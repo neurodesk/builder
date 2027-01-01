@@ -14,7 +14,7 @@ func findNeurocontainersRepo(t *testing.T) string {
 	t.Helper()
 
 	if v := os.Getenv("NEUROCONTAINERS_DIR"); v != "" {
-		if st, err := os.Stat(v); err == nil && st.IsDir() {
+		if st, err := os.Stat(filepath.Join(v, "recipes")); err == nil && st.IsDir() {
 			return v
 		}
 	}
@@ -28,6 +28,9 @@ func findNeurocontainersRepo(t *testing.T) string {
 	for {
 		cand := filepath.Join(dir, "..", "..", "neurocontainers")
 		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			if rst, err := os.Stat(filepath.Join(cand, "recipes")); err != nil || !rst.IsDir() {
+				t.Skip("neurocontainers submodule is not initialized; set NEUROCONTAINERS_DIR to enable parity test")
+			}
 			abs, err := filepath.Abs(cand)
 			if err != nil {
 				t.Fatalf("resolving neurocontainers path: %v", err)

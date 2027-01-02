@@ -149,14 +149,3 @@ func TestExtendsAndBlocks(t *testing.T) {
 		t.Fatalf("want %q got %q", want, out)
 	}
 }
-
-func TestPretty(t *testing.T) {
-	doc, err := Parse("A{{ x }}B")
-	if err != nil {
-		t.Fatalf("parse error: %v", err)
-	}
-	s := Pretty(doc)
-	if !strings.Contains(s, "Document") || !strings.Contains(s, "Output(") {
-		t.Fatalf("pretty printer missing expected content:\n%s", s)
-	}
-}

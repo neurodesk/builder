@@ -61,3 +61,103 @@ func TestRenderDockerfileCollapsesBlankLinesAfterContinuations(t *testing.T) {
 		t.Fatalf("expected sanitized command to retain package arguments, got: %q", cmd)
 	}
 }
+
+func TestRenderDockerfileEnvFormatting(t *testing.T) {
+	df, err := RenderDockerfile([]Directive{
+		From{Image: "ubuntu:22.04"},
+		Env{}, // empty env block should be skipped
+		Env{
+			"Z_VAR": "a\n\tb   c",
+			"A_VAR": `quote "and" \slash`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderDockerfile() error = %v", err)
+	}
+
+	wantBlock := "ENV A_VAR=\"quote \\\"and\\\" \\\\slash\" \\\n    Z_VAR=\"a b c\""
+	if !strings.Contains(df, wantBlock) {
+		t.Fatalf("Dockerfile missing expected ENV block:\nwant:\n%s\ngot:\n%s", wantBlock, df)
+	}
+	if strings.Count(df, "ENV ") != 1 {
+		t.Fatalf("expected exactly 1 ENV instruction (empty block skipped), got:\n%s", df)
+	}
+}
+
+func TestRenderDockerfileUserDeduplication(t *testing.T) {
+	df, err := RenderDockerfile([]Directive{
+		From{Image: "ubuntu:22.04"},
+		User("root"),
+		User("neuro"),
+		User("root"),
+		User("neuro"),
+	})
+	if err != nil {
+		t.Fatalf("RenderDockerfile() error = %v", err)
+	}
+
+	if strings.Contains(df, "useradd --no-user-group --create-home --shell /bin/bash root") {
+		t.Fatalf("root user must not emit useradd:\n%s", df)
+	}
+	if got := strings.Count(df, "useradd --no-user-group --create-home --shell /bin/bash neuro"); got != 1 {
+		t.Fatalf("expected useradd for neuro exactly once, got %d:\n%s", got, df)
+	}
+	if got := strings.Count(df, "USER neuro"); got != 2 {
+		t.Fatalf("expected USER neuro twice, got %d:\n%s", got, df)
+	}
+}
+
+func TestRenderDockerfileMountsCopyAndEntrypoints(t *testing.T) {
+	df, err := RenderDockerfile([]Directive{
+		From{Image: "ubuntu:22.04"},
+		RunWithMounts{
+			Mounts:  []string{"--mount=type=bind,from=cache,source=/,target=/cache,readonly"},
+			Command: "echo a && b > /tmp/out",
+		},
+		Copy{Src: []string{"cache/my file.txt"}, Dest: "/opt/dest dir/"},
+		EntryPoint("echo a < b && c > d"),
+		ExecEntryPoint{"/bin/tool", "--flag=a&b"},
+	})
+	if err != nil {
+		t.Fatalf("RenderDockerfile() error = %v", err)
+	}
+
+	// HTML characters (<, >, &) must not be escaped as \u003c / \u0026.
+	if strings.Contains(df, `\u003c`) || strings.Contains(df, `\u003e`) || strings.Contains(df, `\u0026`) {
+		t.Fatalf("Dockerfile must not HTML-escape shell operators:\n%s", df)
+	}
+	if !strings.Contains(df, `RUN --mount=type=bind,from=cache,source=/,target=/cache,readonly ["/bin/sh","-lec","echo a && b > /tmp/out"]`) {
+		t.Fatalf("unexpected RunWithMounts rendering:\n%s", df)
+	}
+	if !strings.Contains(df, `COPY "cache/my file.txt" "/opt/dest dir/"`) {
+		t.Fatalf("unexpected COPY quoting:\n%s", df)
+	}
+	if !strings.Contains(df, `ENTRYPOINT ["/bin/sh","-lec","echo a < b && c > d"]`) {
+		t.Fatalf("unexpected EntryPoint rendering:\n%s", df)
+	}
+	if !strings.Contains(df, `ENTRYPOINT ["/bin/tool","--flag=a&b"]`) {
+		t.Fatalf("unexpected ExecEntryPoint rendering:\n%s", df)
+	}
+}
+
+func TestRenderDockerfileValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		dir  Directive
+	}{
+		{"empty FROM", From{}},
+		{"COPY without src", Copy{Dest: "/dst"}},
+		{"COPY without dest", Copy{Src: []string{"a"}}},
+		{"empty WORKDIR", Workdir("")},
+		{"empty USER", User("")},
+		{"empty ENTRYPOINT", EntryPoint("")},
+		{"empty ExecEntryPoint", ExecEntryPoint{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := RenderDockerfile([]Directive{tc.dir}); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

@@ -1,6 +1,10 @@
 package recipe
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/neurodesk/builder/pkg/common"
@@ -19,7 +23,7 @@ func TestStarlarkDirectiveValidation(t *testing.T) {
 		{
 			name:      "empty directive",
 			directive: StarlarkDirective{},
-			wantErr:   true, // Must have either script or file
+			wantErr:   true,
 		},
 		{
 			name: "valid script",
@@ -41,7 +45,7 @@ func TestStarlarkDirectiveValidation(t *testing.T) {
 				Script: jinja2.TemplateString("x = 1"),
 				File:   "script.star",
 			},
-			wantErr: true, // Can't have both
+			wantErr: true,
 		},
 	}
 
@@ -55,245 +59,11 @@ func TestStarlarkDirectiveValidation(t *testing.T) {
 	}
 }
 
-func TestStarlarkDirectiveApply(t *testing.T) {
-	// Create a test context
-	ctx := newContext(
-		common.PkgManagerApt,
-		"1.0.0",
-		[]string{}, // no include directories for this test
-		ir.New(),
-		nil,
-	)
-
-	// Test simple script execution
-	directive := StarlarkDirective{
-		Script: jinja2.TemplateString(`
-# Set some variables
-package_name = "test-package"
-version_info = "1.0.0"
-
-# Call built-in functions
-install_packages("curl", "wget")
-set_variable("computed_name", package_name + "-" + version_info)
-`),
-	}
-
-	err := directive.Apply(ctx, "")
-	if err != nil {
-		t.Fatalf("StarlarkDirective.Apply() error = %v", err)
-	}
-
-	// Check that variables were set
-	if val, ok := ctx.variables["computed_name"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			if string(str) != "test-package-1.0.0" {
-				t.Errorf("Expected computed_name='test-package-1.0.0', got %v", string(str))
-			}
-		} else {
-			t.Errorf("Expected computed_name to be StringValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected computed_name variable to be set")
-	}
-}
-
-func TestStarlarkDirectiveWithTemplating(t *testing.T) {
-	// Create a test context with some variables
-	ctx := newContext(
-		common.PkgManagerApt,
-		"2.0.0",
-		[]string{},
-		ir.New(),
-		nil,
-	)
-	ctx.SetVariable("base_name", "myapp")
-
-	// Test script with context object access
-	directive := StarlarkDirective{
-		Script: jinja2.TemplateString(`
-# Use context variables via context object
-app_name = context.base_name
-version = context.version
-
-# Create computed values
-full_name = app_name + "-v" + version
-set_variable("full_app_name", full_name)
-
-# Install packages based on app name
-install_packages(app_name + "-dev", app_name + "-tools")
-`),
-	}
-
-	err := directive.Apply(ctx, "")
-	if err != nil {
-		t.Fatalf("StarlarkDirective.Apply() error = %v", err)
-	}
-
-	// Check that the computed variable was set correctly
-	if val, ok := ctx.variables["full_app_name"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			expected := "myapp-v2.0.0"
-			if string(str) != expected {
-				t.Errorf("Expected full_app_name=%q, got %q", expected, string(str))
-			}
-		} else {
-			t.Errorf("Expected full_app_name to be StringValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected full_app_name variable to be set")
-	}
-}
-
-func TestStarlarkDirectiveComplexScript(t *testing.T) {
-	ctx := newContext(
-		common.PkgManagerApt,
-		"1.5.0",
-		[]string{},
-		ir.New(),
-		nil,
-	)
-	ctx.SetVariable("enable_dev_tools", true)
-	ctx.SetVariable("target_arch", "amd64")
-
-	directive := StarlarkDirective{
-		Script: jinja2.TemplateString(`
-def install_all_packages():
-    if context.enable_dev_tools:
-        install_packages("build-essential", "cmake")
-    
-    if context.target_arch == "amd64":
-        install_packages("libc6-dev")
-    
-    # Set computed configuration
-    config_name = "build-config-" + context.target_arch
-    if context.enable_dev_tools:
-        config_name = config_name + "-dev"
-    
-    set_variable("build_config", config_name)
-
-# Call the function
-install_all_packages()
-`),
-	}
-
-	err := directive.Apply(ctx, "")
-	if err != nil {
-		t.Fatalf("StarlarkDirective.Apply() error = %v", err)
-	}
-
-	// Check the computed build config
-	if val, ok := ctx.variables["build_config"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			expected := "build-config-amd64-dev"
-			if string(str) != expected {
-				t.Errorf("Expected build_config=%q, got %q", expected, string(str))
-			}
-		} else {
-			t.Errorf("Expected build_config to be StringValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected build_config variable to be set")
-	}
-}
-
-func TestStarlarkContextObjectAccess(t *testing.T) {
+func TestStarlarkDirectiveEmitsIRAndVariables(t *testing.T) {
 	ctx := newContext(
 		common.PkgManagerApt,
 		"1.2.3",
-		[]string{},
-		ir.New(),
 		nil,
-	)
-	ctx.SetVariable("test_var", "test_value")
-	ctx.SetVariable("boolean_var", true)
-
-	directive := StarlarkDirective{
-		Script: jinja2.TemplateString(`
-# Test accessing variables via context object
-version_from_context = context.version
-test_from_context = context.test_var
-bool_from_context = context.boolean_var
-
-# Test accessing the same via local object
-version_from_local = local.version
-test_from_local = local.test_var
-
-# Set variables based on context access
-set_variable("accessed_version", version_from_context)
-set_variable("accessed_test", test_from_context)
-set_variable("accessed_bool", bool_from_context)
-
-# Verify local and context are the same
-def check_objects_match():
-    if version_from_context == version_from_local and test_from_context == test_from_local:
-        set_variable("objects_match", True)
-    else:
-        set_variable("objects_match", False)
-
-check_objects_match()
-`),
-	}
-
-	err := directive.Apply(ctx, "")
-	if err != nil {
-		t.Fatalf("StarlarkDirective.Apply() error = %v", err)
-	}
-
-	// Check that variables were accessed correctly
-	if val, ok := ctx.variables["accessed_version"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			if string(str) != "1.2.3" {
-				t.Errorf("Expected accessed_version='1.2.3', got %q", string(str))
-			}
-		} else {
-			t.Errorf("Expected accessed_version to be StringValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected accessed_version variable to be set")
-	}
-
-	if val, ok := ctx.variables["accessed_test"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			if string(str) != "test_value" {
-				t.Errorf("Expected accessed_test='test_value', got %q", string(str))
-			}
-		} else {
-			t.Errorf("Expected accessed_test to be StringValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected accessed_test variable to be set")
-	}
-
-	if val, ok := ctx.variables["accessed_bool"]; ok {
-		if boolVal, ok := val.(jinja2.BoolValue); ok {
-			if !bool(boolVal) {
-				t.Errorf("Expected accessed_bool=true, got %v", bool(boolVal))
-			}
-		} else {
-			t.Errorf("Expected accessed_bool to be BoolValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected accessed_bool variable to be set")
-	}
-
-	if val, ok := ctx.variables["objects_match"]; ok {
-		if boolVal, ok := val.(jinja2.BoolValue); ok {
-			if !bool(boolVal) {
-				t.Error("Expected context and local objects to provide the same values")
-			}
-		} else {
-			t.Errorf("Expected objects_match to be BoolValue, got %T", val)
-		}
-	} else {
-		t.Error("Expected objects_match variable to be set")
-	}
-}
-
-func TestStarlarkDirectiveFullFunctionality(t *testing.T) {
-	ctx := newContext(
-		common.PkgManagerApt,
-		"1.0.0",
-		[]string{},
 		ir.New(),
 		nil,
 	)
@@ -302,101 +72,114 @@ func TestStarlarkDirectiveFullFunctionality(t *testing.T) {
 
 	directive := StarlarkDirective{
 		Script: jinja2.TemplateString(`
-# Test comprehensive Starlark functionality
-app = context.app_name
-version = context.version
+def main():
+    # context and local must expose identical recipe values
+    if context.version != local.version or context.app_name != local.app_name:
+        fail("context/local mismatch")
 
-# Install base packages
-install_packages("curl", "wget")
+    install_packages("curl", "wget")
+    set_environment("APP_NAME", context.app_name)
+    set_environment("APP_VERSION", context.version)
 
-# Install app-specific packages  
-install_packages(app + "-dev", app + "-client")
-
-# Set environment variables
-set_environment("APP_NAME", app)
-set_environment("APP_VERSION", version)
-
-def setup_ssl():
     if context.enable_ssl:
-        install_packages("openssl", "ca-certificates")
-        set_environment("ENABLE_SSL", "true")
-        run_command("openssl version")
+        run_command("echo ssl-enabled")
+    run_command("echo done")
 
-setup_ssl()
+    set_variable("full_name", context.app_name + "-" + context.version)
+    set_variable("retries", 3)
+    set_variable("enabled", context.enable_ssl)
+    set_variable("tags", ["a", "b"])
+    set_variable("meta", {"k": "v"})
 
-# Set computed variables
-full_app_name = app + "-v" + version
-set_variable("full_app_name", full_app_name)
-
-# Run final setup
-run_command("echo 'Setup complete for " + full_app_name + "'")
+main()
 `),
 	}
 
-	err := directive.Apply(ctx, "")
-	if err != nil {
+	if err := directive.Apply(ctx, "starlark-1"); err != nil {
 		t.Fatalf("StarlarkDirective.Apply() error = %v", err)
 	}
 
-	// Check computed variable
-	if val, ok := ctx.variables["full_app_name"]; ok {
-		if str, ok := val.(jinja2.StringValue); ok {
-			expected := "myapp-v1.0.0"
-			if string(str) != expected {
-				t.Errorf("Expected full_app_name=%q, got %q", expected, string(str))
-			}
-		} else {
-			t.Errorf("Expected full_app_name to be StringValue, got %T", val)
+	// Verify typed variable propagation and cleanup of internal _starlark_env_ keys.
+	wantVars := map[string]jinja2.Value{
+		"full_name": jinja2.StringValue("myapp-1.2.3"),
+		"retries":   jinja2.IntValue(3),
+		"enabled":   jinja2.BoolValue(true),
+		"tags":      jinja2.ListValue{jinja2.StringValue("a"), jinja2.StringValue("b")},
+		"meta":      jinja2.DictValue{"k": jinja2.StringValue("v")},
+	}
+	for k, want := range wantVars {
+		got, ok := ctx.variables[k]
+		if !ok {
+			t.Errorf("missing variable %q", k)
+			continue
 		}
-	} else {
-		t.Error("Expected full_app_name variable to be set")
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("variable %q = %#v, want %#v", k, got, want)
+		}
+	}
+	for k := range ctx.variables {
+		if strings.HasPrefix(k, "_starlark_env_") {
+			t.Errorf("temporary variable %q was not cleaned up", k)
+		}
 	}
 
-	// Verify the builder was modified by checking the compiled definition
+	// Verify a second directive does not replay run_command entries from the first.
+	second := StarlarkDirective{
+		Script: jinja2.TemplateString(`run_command("echo second")`),
+	}
+	if err := second.Apply(ctx, "starlark-2"); err != nil {
+		t.Fatalf("second StarlarkDirective.Apply() error = %v", err)
+	}
+
 	def, err := ctx.Compile()
 	if err != nil {
-		t.Fatalf("Failed to compile context: %v", err)
+		t.Fatalf("Compile() error = %v", err)
 	}
 
-	// Check that commands and environment variables were added
-	// Note: This is a basic check - in a real test you'd verify the specific commands/env vars
-	if len(def.Directives) == 0 {
-		t.Error("Expected some build directives to be generated")
+	var runCmds []string
+	var envMap map[string]string
+	for _, d := range def.Directives {
+		switch v := d.Directive.(type) {
+		case ir.RunDirective:
+			runCmds = append(runCmds, string(v))
+		case ir.EnvironmentDirective:
+			envMap = map[string]string(v)
+		}
+	}
+
+	// Expected RUN directives: install_packages, "echo ssl-enabled", "echo done", "echo second".
+	if len(runCmds) != 4 {
+		t.Fatalf("got %d RUN directives (%v), want 4", len(runCmds), runCmds)
+	}
+	if !strings.Contains(runCmds[0], "apt-get install") || !strings.Contains(runCmds[0], "curl") || !strings.Contains(runCmds[0], "wget") {
+		t.Errorf("unexpected install_packages RUN command: %q", runCmds[0])
+	}
+	if runCmds[1] != "echo ssl-enabled" || runCmds[2] != "echo done" || runCmds[3] != "echo second" {
+		t.Errorf("unexpected run_command sequence: %v", runCmds[1:])
+	}
+
+	wantEnv := map[string]string{"APP_NAME": "myapp", "APP_VERSION": "1.2.3"}
+	if !reflect.DeepEqual(envMap, wantEnv) {
+		t.Errorf("EnvironmentDirective = %v, want %v", envMap, wantEnv)
 	}
 }
 
-func TestStarlarkRunCommandAccumulation(t *testing.T) {
-	ctx := newContext(
-		common.PkgManagerApt,
-		"1.0.0",
-		[]string{},
-		ir.New(),
-		nil,
-	)
-
-	directive := StarlarkDirective{
-		Script: jinja2.TemplateString(`
-run_command("echo one")
-run_command("echo two")
-`),
+func TestStarlarkDirectiveFileLoading(t *testing.T) {
+	incDir := t.TempDir()
+	scriptPath := filepath.Join(incDir, "setup.star")
+	if err := os.WriteFile(scriptPath, []byte(`set_variable("loaded_from_file", context.version)`), 0o644); err != nil {
+		t.Fatalf("writing script file: %v", err)
 	}
 
-	if err := directive.Apply(ctx, ""); err != nil {
-		t.Fatalf("Apply failed: %v", err)
+	ctx := newContext(common.PkgManagerApt, "9.0.0", []string{incDir}, ir.New(), nil)
+	if err := (StarlarkDirective{File: "setup.star"}).Apply(ctx, "src"); err != nil {
+		t.Fatalf("Apply(file) error = %v", err)
+	}
+	if got := ctx.variables["loaded_from_file"]; got != jinja2.StringValue("9.0.0") {
+		t.Fatalf("loaded_from_file = %#v, want StringValue(\"9.0.0\")", got)
 	}
 
-	def, err := ctx.Compile()
-	if err != nil {
-		t.Fatalf("compile: %v", err)
-	}
-	var runCount int
-	for _, d := range def.Directives {
-		switch d.Directive.(type) {
-		case ir.RunDirective, ir.RunWithMountsDirective:
-			runCount++
-		}
-	}
-	if runCount < 2 {
-		t.Fatalf("expected at least 2 RUN directives, got %d", runCount)
+	if err := (StarlarkDirective{File: "missing.star"}).Apply(ctx, "src"); err == nil {
+		t.Fatal("expected error for missing starlark file, got nil")
 	}
 }

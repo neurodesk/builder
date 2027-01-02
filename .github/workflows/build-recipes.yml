@@ -9,6 +9,7 @@ permissions:
 jobs:
   build_cli:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       artifact: builder-cli
     steps:
@@ -34,12 +35,15 @@ jobs:
         with:
           name: builder-cli
           path: builder
+          retention-days: 7
           if-no-files-found: error
 
   discover:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_recipes: ${{ steps.set-matrix.outputs.has_recipes }}
     steps:
       - name: Checkout builder
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -50,28 +54,50 @@ jobs:
           repository: neuroDesk/neurocontainers
           path: neurocontainers
 
-      - name: Discover recipes and emit matrix
+      - name: Discover recipes and emit sharded matrix
         id: set-matrix
         run: |
-          json=$(python3 - <<'PY'
-          import os, json
-          root = os.environ['GITHUB_WORKSPACE']
-          base = os.path.join(root, 'neurocontainers', 'recipes')
-          include = []
+          python3 - <<'PY'
+          import json
+          import os
+
+          MAX_SHARDS = 50
+          root = os.environ["GITHUB_WORKSPACE"]
+          base = os.path.join(root, "neurocontainers", "recipes")
+
+          recipes = []
           if os.path.isdir(base):
               for name in sorted(os.listdir(base)):
                   d = os.path.join(base, name)
-                  if os.path.isdir(d) and os.path.isfile(os.path.join(d, 'build.yaml')):
-                      include.append({"recipe_dir": d, "recipe_name": name})
-          print(json.dumps({"include": include}))
+                  if os.path.isdir(d) and os.path.isfile(os.path.join(d, "build.yaml")):
+                      recipes.append(name)
+
+          num_shards = min(len(recipes), MAX_SHARDS)
+          shards = [[] for _ in range(num_shards)]
+          for idx, name in enumerate(recipes):
+              shards[idx % num_shards].append(name)
+
+          include = [
+              {
+                  "shard": i + 1,
+                  "total_shards": num_shards,
+                  "recipes": shard_recipes,
+              }
+              for i, shard_recipes in enumerate(shards)
+          ]
+
+          matrix_json = json.dumps({"include": include}, separators=(",", ":"))
+          has_recipes = "true" if include else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={matrix_json}\n")
+              out.write(f"has_recipes={has_recipes}\n")
           PY
-          )
-          echo "matrix=$json" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [discover, build_cli]
+    if: needs.discover.outputs.has_recipes == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
@@ -112,17 +138,36 @@ jobs:
         run: |
           docker system prune -af --volumes || true
 
-      - name: Build recipe
+      - name: Build recipes in shard
         env:
           BUILDER_HTTP_CACHE_DIR: ${{ github.workspace }}/.httpcache
+          SHARD_INDEX: ${{ matrix.shard }}
+          TOTAL_SHARDS: ${{ matrix.total_shards }}
+          SHARD_RECIPES_JSON: ${{ toJson(matrix.recipes) }}
         run: |
           set -euo pipefail
-          RECIPE_DIR='${{ matrix.recipe_dir }}'
-          echo "Building recipe at ${RECIPE_DIR}"
           mkdir -p logs
-          # Capture full logs while keeping live output
-          ./builder build "${RECIPE_DIR}" --config builder.config.yaml 2>&1 | tee "logs/build.log"
-          exit ${PIPESTATUS[0]}
+          mapfile -t RECIPES < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["SHARD_RECIPES_JSON"])))')
+          echo "Shard ${SHARD_INDEX}/${TOTAL_SHARDS}: building ${#RECIPES[@]} recipe(s)"
+          failed=()
+          for recipe_name in "${RECIPES[@]}"; do
+            recipe_dir="${GITHUB_WORKSPACE}/neurocontainers/recipes/${recipe_name}"
+            echo "::group::Building ${recipe_name} (${recipe_dir})"
+            set +e
+            ./builder build "${recipe_dir}" --config builder.config.yaml 2>&1 | tee "logs/${recipe_name}.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "::endgroup::"
+            if [[ "$rc" -ne 0 ]]; then
+              echo "::error::Recipe ${recipe_name} failed with exit code ${rc}"
+              failed+=("${recipe_name}")
+            fi
+            docker system prune -af --volumes || true
+          done
+          if [[ "${#failed[@]}" -gt 0 ]]; then
+            echo "Failed recipes in shard ${SHARD_INDEX}: ${failed[*]}" >&2
+            exit 1
+          fi
 
       - name: Free disk space after build
         if: always()
@@ -133,6 +178,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: build-log-${{ matrix.recipe_name }}
-          path: logs/build.log
+          name: build-logs-shard-${{ matrix.shard }}
+          path: logs/
+          retention-days: 7
           if-no-files-found: warn

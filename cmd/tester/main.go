@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -233,21 +234,54 @@ func (ct *containerTester) testExecutable(name string, top bool) (ExecutableResu
 	return ret, nil
 }
 
-func (ct *containerTester) run() error {
-	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+func defaultDeployPaths() string {
+	if p := os.Getenv("DEPLOY_PATH"); p != "" {
+		return p
+	}
+	return os.Getenv("DEPLOY_PATHS")
+}
+
+func splitColonList(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, item := range strings.Split(raw, ":") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func hasExecutableError(res ExecutableResult) bool {
+	if res.Error != "" {
+		return true
+	}
+	for _, dep := range res.Dependencies {
+		if hasExecutableError(dep) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ct *containerTester) run(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("tester", flag.ContinueOnError)
 
 	captureOutput := fs.Bool("capture-output", false, "Capture output of running each executable")
 	deployBins := fs.String("deploy-bins", os.Getenv("DEPLOY_BINS"), "Colon-separated list of binaries to test")
-	deployPaths := fs.String("deploy-paths", os.Getenv("DEPLOY_PATHS"), "Colon-separated list of paths to search for executables to test")
+	deployPaths := fs.String("deploy-paths", defaultDeployPaths(), "Colon-separated list of paths to search for executables to test")
 
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parsing flags: %w", err)
 	}
 
 	ct.captureOutput = *captureOutput
 
-	deployBinsList := strings.Split(*deployBins, ":")
-	deployPathsList := strings.Split(*deployPaths, ":")
+	deployBinsList := splitColonList(*deployBins)
+	deployPathsList := splitColonList(*deployPaths)
 
 	results := TestResults{
 		DeployBins:  deployBinsList,
@@ -265,10 +299,6 @@ func (ct *containerTester) run() error {
 	}
 
 	for _, path := range deployPathsList {
-		if path == "" {
-			continue
-		}
-
 		files, err := os.ReadDir(path)
 		if err != nil {
 			return fmt.Errorf("reading deploy path %q: %w", path, err)
@@ -278,16 +308,20 @@ func (ct *containerTester) run() error {
 				continue
 			}
 
-			// check if the file is executable
-			info, err := file.Info()
+			fullPath := filepath.Join(path, file.Name())
+			info, err := os.Stat(fullPath)
 			if err != nil {
-				return fmt.Errorf("getting info for file %q in path %q: %w", file.Name(), path, err)
+				results.Executables[file.Name()] = ExecutableResult{
+					FullPath: fullPath,
+					Error:    fmt.Sprintf("stat %q: %v", fullPath, err),
+				}
+				continue
 			}
-			if info.Mode()&0111 == 0 {
+			if info.IsDir() || info.Mode()&0111 == 0 {
 				continue
 			}
 
-			res, err := ct.testExecutable(filepath.Join(path, file.Name()), true)
+			res, err := ct.testExecutable(fullPath, true)
 			if err != nil {
 				res.Error = err.Error()
 			}
@@ -296,8 +330,19 @@ func (ct *containerTester) run() error {
 		}
 	}
 
-	if err := json.NewEncoder(os.Stdout).Encode(results); err != nil {
+	if err := json.NewEncoder(stdout).Encode(results); err != nil {
 		return fmt.Errorf("encoding test results: %w", err)
+	}
+
+	var failed []string
+	for name, res := range results.Executables {
+		if hasExecutableError(res) {
+			failed = append(failed, name)
+		}
+	}
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return fmt.Errorf("%d executable(s) failed verification: %s", len(failed), strings.Join(failed, ", "))
 	}
 
 	return nil
@@ -305,7 +350,7 @@ func (ct *containerTester) run() error {
 
 func main() {
 	tester := &containerTester{}
-	if err := tester.run(); err != nil {
+	if err := tester.run(os.Args[1:], os.Stdout); err != nil {
 		slog.Error("fatal", "error", err)
 		os.Exit(1)
 	}

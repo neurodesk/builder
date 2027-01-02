@@ -1,0 +1,32 @@
+# VCS and CI metadata
+.git
+.github
+.gitignore
+.gitmodules
+renovate.json
+
+# Submodule and example recipes (not needed to build the builder binary)
+neurocontainers/
+examples/
+
+# Local build artifacts, caches, and runtime outputs
+local/
+.httpcache/
+.go*
+sifs/
+work/
+results/
+logs/
+builder
+tester
+builder.config.yaml
+*.sif
+*.tar
+
+# Top-level docs and helper scripts not copied into the image
+/*.md
+build.sh
+build_tester.sh
+test.sh
+vibe.sh
+builder.config.yaml.example

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -87,44 +88,14 @@ func SubmitToDockerViaBuildx(
 	}
 
 	statusCh := make(chan *bkclient.SolveStatus, 16)
+	var vertexNamesMu sync.Mutex
 
 	// Stream progress in a separate goroutine.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-
-		// Single JSON encoder for stdout fallback.
-		var enc *json.Encoder
-		if outputChannel == nil {
-			enc = json.NewEncoder(os.Stdout)
-		}
-
-		for s := range statusCh {
-			// Enrich/patch vertex names when BuildKit supplies them; this also
-			// captures names for vertices we didn't explicitly name.
-			for i := range s.Vertexes {
-				d := s.Vertexes[i].Digest.String()
-				if s.Vertexes[i].Name != "" {
-					vertexNames[d] = s.Vertexes[i].Name
-				} else if n, ok := vertexNames[d]; ok && n != "" {
-					// Populate missing Name for easier consumption.
-					s.Vertexes[i].Name = n
-				}
-			}
-
-			event := Event{
-				Type:        EventTypeStatus,
-				Status:      s,
-				VertexNames: vertexNames,
-			}
-
-			if outputChannel != nil {
-				outputChannel <- event
-			} else {
-				_ = enc.Encode(event)
-			}
-		}
+		streamSolveStatus(ctx, statusCh, vertexNames, &vertexNamesMu, outputChannel, os.Stdout)
 	}()
 
 	// Kick off the solve.
@@ -151,14 +122,9 @@ func SubmitToDockerViaBuildx(
 		event := Event{
 			Type:        EventTypeError,
 			Error:       err.Error(),
-			VertexNames: vertexNames,
+			VertexNames: cloneVertexNames(&vertexNamesMu, vertexNames),
 		}
-		if outputChannel != nil {
-			outputChannel <- event
-		} else {
-			enc := json.NewEncoder(os.Stdout)
-			_ = enc.Encode(event)
-		}
+		emitFinalEvent(ctx, outputChannel, os.Stdout, event)
 		return err
 	}
 
@@ -166,16 +132,92 @@ func SubmitToDockerViaBuildx(
 	event := Event{
 		Type:        EventTypeResult,
 		Result:      resp,
-		VertexNames: vertexNames,
+		VertexNames: cloneVertexNames(&vertexNamesMu, vertexNames),
 	}
-	if outputChannel != nil {
-		outputChannel <- event
-	} else {
-		enc := json.NewEncoder(os.Stdout)
-		_ = enc.Encode(event)
-	}
+	emitFinalEvent(ctx, outputChannel, os.Stdout, event)
 
 	return nil
+}
+
+func cloneVertexNames(mu *sync.Mutex, vertexNames map[string]string) map[string]string {
+	mu.Lock()
+	defer mu.Unlock()
+	return maps.Clone(vertexNames)
+}
+
+func emitEvent(ctx context.Context, outputChannel chan Event, enc *json.Encoder, event Event) {
+	if outputChannel != nil {
+		select {
+		case outputChannel <- event:
+		case <-ctx.Done():
+		}
+		return
+	}
+	if enc != nil {
+		_ = enc.Encode(event)
+	}
+}
+
+func emitFinalEvent(ctx context.Context, outputChannel chan Event, stdout io.Writer, event Event) {
+	if outputChannel != nil {
+		if ctx.Err() != nil {
+			select {
+			case outputChannel <- event:
+			default:
+			}
+			return
+		}
+		select {
+		case outputChannel <- event:
+		case <-ctx.Done():
+		}
+		return
+	}
+	if stdout != nil {
+		_ = json.NewEncoder(stdout).Encode(event)
+	}
+}
+
+func streamSolveStatus(
+	ctx context.Context,
+	statusCh <-chan *bkclient.SolveStatus,
+	vertexNames map[string]string,
+	mu *sync.Mutex,
+	outputChannel chan Event,
+	stdout io.Writer,
+) {
+	var enc *json.Encoder
+	if outputChannel == nil && stdout != nil {
+		enc = json.NewEncoder(stdout)
+	}
+
+	for s := range statusCh {
+		if s == nil {
+			continue
+		}
+		// Enrich/patch vertex names when BuildKit supplies them; this also
+		// captures names for vertices we didn't explicitly name.
+		mu.Lock()
+		for i := range s.Vertexes {
+			d := s.Vertexes[i].Digest.String()
+			if s.Vertexes[i].Name != "" {
+				vertexNames[d] = s.Vertexes[i].Name
+			} else if n, ok := vertexNames[d]; ok && n != "" {
+				// Populate missing Name for easier consumption.
+				s.Vertexes[i].Name = n
+			}
+		}
+		namesSnapshot := maps.Clone(vertexNames)
+		mu.Unlock()
+
+		event := Event{
+			Type:        EventTypeStatus,
+			Status:      s,
+			VertexNames: namesSnapshot,
+		}
+
+		emitEvent(ctx, outputChannel, enc, event)
+	}
 }
 
 // buildVertexNameIndex extracts digest->custom name mapping from LLB metadata.

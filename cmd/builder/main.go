@@ -12,7 +12,9 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,17 +200,23 @@ func copyFile(src, dst string, exec bool) error {
 }
 
 // helper: try to hard link cache entries into the build context to avoid copying where possible
-func linkOrCopyCacheFile(src, dst string) error {
+func linkOrCopyCacheFile(src, dst string, exec bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 	if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.Link(src, dst); err == nil {
-		return nil
+	if !exec {
+		if err := os.Link(src, dst); err == nil {
+			return nil
+		}
+	} else if st, err := os.Stat(src); err == nil && st.Mode()&0o111 == 0o111 {
+		if err := os.Link(src, dst); err == nil {
+			return nil
+		}
 	}
-	return copyFile(src, dst, false)
+	return copyFile(src, dst, exec)
 }
 
 // helper: parse local flags into keys and kv pairs
@@ -320,7 +328,7 @@ func stageIntoBuildContext(cfg builderConfig, recipePath, dockerfile, buildDir s
 			if verbose {
 				fmt.Printf("[verbose] Staging local file %s -> %s\n", src, dst)
 			}
-			if err := copyFile(src, dst, f.Executable); err != nil {
+			if err := linkOrCopyCacheFile(src, dst, f.Executable); err != nil {
 				return fmt.Errorf("staging local file %q: %w", f.Name, err)
 			}
 		case f.URL != "":
@@ -339,7 +347,7 @@ func stageIntoBuildContext(cfg builderConfig, recipePath, dockerfile, buildDir s
 					fmt.Printf("[verbose] Downloaded to cache %s\n", localPath)
 				}
 			}
-			if err := copyFile(localPath, dst, f.Executable); err != nil {
+			if err := linkOrCopyCacheFile(localPath, dst, f.Executable); err != nil {
 				return fmt.Errorf("staging downloaded file %q: %w", f.URL, err)
 			}
 		default:
@@ -407,13 +415,14 @@ func stageIntoBuildContext(cfg builderConfig, recipePath, dockerfile, buildDir s
 			if !strings.Contains(srcNorm, "/") {
 				if _, ok := vset[srcNorm]; ok {
 					cacheSrc := filepath.Join(buildDir, "cache", filepath.FromSlash(srcNorm))
-					if st, err := os.Stat(cacheSrc); err != nil || st.IsDir() {
+					st, err := os.Stat(cacheSrc)
+					if err != nil || st.IsDir() {
 						return fmt.Errorf("virtual COPY source %q not found in staged cache at %q", srcRel, cacheSrc)
 					}
 					if verbose {
 						fmt.Printf("[verbose] Materializing virtual file %s -> %s\n", cacheSrc, bcPath)
 					}
-					if err := linkOrCopyCacheFile(cacheSrc, bcPath); err != nil {
+					if err := linkOrCopyCacheFile(cacheSrc, bcPath, st.Mode()&0o111 != 0); err != nil {
 						return fmt.Errorf("copying virtual file %q into build context: %w", srcRel, err)
 					}
 					continue
@@ -442,9 +451,9 @@ func stageIntoBuildContext(cfg builderConfig, recipePath, dockerfile, buildDir s
 				}
 			} else {
 				if verbose {
-					fmt.Printf("[verbose] Copying file %s -> %s\n", srcEval, bcPath)
+					fmt.Printf("[verbose] Staging file %s -> %s\n", srcEval, bcPath)
 				}
-				if err := copyFile(srcEval, bcPath, false); err != nil {
+				if err := linkOrCopyCacheFile(srcEval, bcPath, st.Mode()&0o111 != 0); err != nil {
 					return fmt.Errorf("copying file %q into build context: %w", srcRel, err)
 				}
 			}
@@ -547,17 +556,30 @@ func prepareDockerStage(stage *genericStageResult) (*dockerStageResult, error) {
 		return nil, err
 	}
 
+	arch := ""
+	if len(build.Architectures) > 0 {
+		arch = string(build.Architectures[0])
+	}
+
 	return &dockerStageResult{
 		Name:           build.Name,
 		Version:        build.Version,
 		Tag:            build.Name + ":" + build.Version,
-		Arch:           string(build.Architectures[0]),
+		Arch:           arch,
 		BuildDir:       buildDir,
 		DockerfilePath: dockerfilePath,
 		CacheDir:       filepath.Join(buildDir, "cache"),
 		LocalContext:   stage.locals,
 		Dockerfile:     dockerfile,
 	}, nil
+}
+
+func stageRecipe(cfg builderConfig, recipeName string, locals []string) (*dockerStageResult, error) {
+	stage, err := prepareStage(cfg, recipeName, locals)
+	if err != nil {
+		return nil, err
+	}
+	return prepareDockerStage(stage)
 }
 
 func compileRecipe(cfg builderConfig, recipeDir string) (*compiledRecipe, error) {
@@ -830,7 +852,7 @@ var stageCmd = cobra.Command{
 		if err != nil {
 			return err
 		}
-		res, err := prepareStage(cfg, recipeName, locals)
+		res, err := stageRecipe(cfg, recipeName, locals)
 		if err != nil {
 			return err
 		}
@@ -1449,11 +1471,147 @@ type apiServer struct {
 	builds map[string]*buildSession
 }
 
+const (
+	maxFileWriteBodyBytes  int64 = 10 << 20 // 10 MiB
+	maxBuildReqBodyBytes   int64 = 1 << 20  // 1 MiB
+	maxBuildEventHistory         = 64
+	subscriberEventBufSize       = 64
+)
+
 type buildSession struct {
 	id      string
 	created time.Time
 	cancel  context.CancelFunc
-	events  chan ir.Event
+
+	mu      sync.Mutex
+	closed  bool
+	history []ir.Event
+	subs    map[chan ir.Event]struct{}
+}
+
+func newBuildSession(id string, cancel context.CancelFunc) *buildSession {
+	return &buildSession{
+		id:      id,
+		created: time.Now(),
+		cancel:  cancel,
+		subs:    make(map[chan ir.Event]struct{}),
+	}
+}
+
+func (b *buildSession) publish(ev ir.Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if len(b.history) >= maxBuildEventHistory {
+		copy(b.history, b.history[1:])
+		b.history[len(b.history)-1] = ev
+	} else {
+		b.history = append(b.history, ev)
+	}
+	for ch := range b.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (b *buildSession) subscribe() (<-chan ir.Event, func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ch := make(chan ir.Event, subscriberEventBufSize)
+	for _, ev := range b.history {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	if b.closed {
+		close(ch)
+		return ch, func() {}
+	}
+	b.subs[ch] = struct{}{}
+	return ch, func() {
+		b.mu.Lock()
+		delete(b.subs, ch)
+		b.mu.Unlock()
+	}
+}
+
+func (b *buildSession) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for ch := range b.subs {
+		close(ch)
+		delete(b.subs, ch)
+	}
+}
+
+func (b *buildSession) startEventPump() (chan ir.Event, <-chan struct{}) {
+	raw := make(chan ir.Event, 64)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ev := range raw {
+			b.publish(ev)
+		}
+		b.close()
+	}()
+	return raw, done
+}
+
+func isLoopbackHost(hostport string) bool {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isAllowedOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return isLoopbackHost(u.Host)
+}
+
+func localOnlyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && !isAllowedOrigin(origin) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func newAPIServer(cfg builderConfig) *apiServer {
@@ -1483,7 +1641,7 @@ func (s *apiServer) routes() http.Handler {
 	mux.HandleFunc("/api/v1/builds", s.handleBuildsCollection) // POST
 	mux.HandleFunc("/api/v1/builds/", s.handleBuildItem)       // GET events / DELETE
 
-	return loggingMiddleware(mux)
+	return loggingMiddleware(localOnlyMiddleware(mux))
 }
 
 // GET /api/v1/files?ext=.yaml
@@ -1576,11 +1734,17 @@ func (s *apiServer) handleFilesWithPath(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "repository is read-only", http.StatusForbidden)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxFileWriteBodyBytes)
 		var req struct {
 			Content string `json:"content"`
 			ETag    string `json:"etag"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
@@ -1628,6 +1792,7 @@ func (s *apiServer) handleBuildsCollection(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBuildReqBodyBytes)
 	var req struct {
 		FilePath    string            `json:"filePath"`
 		Method      string            `json:"method"`
@@ -1635,6 +1800,11 @@ func (s *apiServer) handleBuildsCollection(w http.ResponseWriter, r *http.Reques
 		Locals      map[string]string `json:"locals"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -1681,13 +1851,8 @@ func (s *apiServer) handleBuildsCollection(w http.ResponseWriter, r *http.Reques
 	// IMPORTANT: do not tie build lifecycle to this request context,
 	// otherwise the build is cancelled as soon as we return 202.
 	ctx, cancel := context.WithCancel(context.Background())
-	evCh := make(chan ir.Event, 32)
-	sess := &buildSession{
-		id:      buildID,
-		created: time.Now(),
-		cancel:  cancel,
-		events:  evCh,
-	}
+	sess := newBuildSession(buildID, cancel)
+	evCh, pumpDone := sess.startEventPump()
 
 	s.mu.Lock()
 	s.builds[buildID] = sess
@@ -1697,6 +1862,8 @@ func (s *apiServer) handleBuildsCollection(w http.ResponseWriter, r *http.Reques
 	go func() {
 		defer func() {
 			close(evCh)
+			<-pumpDone
+			cancel()
 			s.mu.Lock()
 			delete(s.builds, buildID)
 			s.mu.Unlock()
@@ -1736,11 +1903,13 @@ func (s *apiServer) handleBuildItem(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "keep-alive")
 		flusher, _ := w.(http.Flusher)
 		ctx := r.Context()
+		events, unsubscribe := sess.subscribe()
+		defer unsubscribe()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case ev, ok := <-sess.events:
+			case ev, ok := <-events:
 				if !ok {
 					return
 				}
